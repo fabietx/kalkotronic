@@ -32,9 +32,21 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# Se uno di questi testi compare nella risposta, l'ESP sta servendo
-# la pagina di configurazione wifi invece dei dati dell'impianto
-PORTAL_MARKERS = ("wifisave",)
+# Se uno di questi testi compare nella risposta, l'ESP sta servendo il portale
+# di configurazione wifi (WiFiManager) invece dei dati dell'impianto. Dopo un
+# crash l'ESP resta connesso al wifi ma serve la pagina principale del portale
+# (titolo KT_config_AP, pulsanti Configura WiFi / Info / Reset / Connessione
+# Diretta) per qualunque URL: "wifisave" compare solo nel form di /wifi, per
+# questo da solo non bastava.
+PORTAL_MARKERS = ("wifisave", "wifimanager", "kt_config_ap")
+
+# Pagine del form wifi del portale: /0wifi è la variante senza scansione delle
+# reti (più leggera per l'ESP), /wifi quella standard
+PORTAL_FORM_PATHS = ("0wifi", "wifi")
+
+# Campi del form che l'integrazione imposta sempre con i propri valori: rete
+# e password, e l'IP statico, che deve restare quello interrogato da HA
+MANAGED_FIELDS = ("s", "p", "ip")
 
 # Valore inviato nel campo "blynk" del portale di configurazione: è lo stesso
 # usato dalla v0.4. L'integrazione non usa Blynk, ma il portale si aspetta il campo.
@@ -187,18 +199,29 @@ class KalkotronicClient:
                 return
             self._last_recovery = time.monotonic()
 
-            query = urlencode(
-                {
-                    "s": self._ssid,
-                    "p": self._password,
-                    "server": "",
-                    "port": "8080",
-                    "blynk": BLYNK_TOKEN,
-                    "ip": self._host,
-                    "gw": self._gateway,
-                    "sn": self._subnet,
-                }
+            # Valori di riserva della v0.4, usati se il form non è leggibile
+            params: dict[str, str] = {
+                "server": "",
+                "port": "8080",
+                "blynk": BLYNK_TOKEN,
+            }
+            # I campi aggiuntivi del form (server, porta, token...) vengono
+            # reinviati con i valori che l'ESP ha già salvato, così il
+            # salvataggio non cambia nulla oltre alla rete
+            form = await self._read_wifi_form()
+            params.update(
+                {k: v for k, v in form.items() if k not in MANAGED_FIELDS}
             )
+            # Gateway e subnet: quelli già compilati nel form, altrimenti
+            # quelli impostati nell'integrazione
+            for field, configured in (("gw", self._gateway), ("sn", self._subnet)):
+                if not params.get(field):
+                    params[field] = configured
+            params.update({"s": self._ssid, "p": self._password, "ip": self._host})
+            # SSID e password per primi, come nel form originale
+            ordered = {key: params[key] for key in ("s", "p")}
+            ordered.update({k: v for k, v in params.items() if k not in ordered})
+            query = urlencode(ordered)
             # encoded=True evita la doppia codifica da parte di aiohttp
             url = URL(f"http://{self._host}/wifisave?{query}", encoded=True)
 
@@ -211,6 +234,27 @@ class KalkotronicClient:
                 "Parametri wifi reinviati a %s, attendo il riavvio", self._host
             )
             await asyncio.sleep(REBOOT_WAIT)
+
+    async def _read_wifi_form(self) -> dict[str, str]:
+        """Campi e valori attuali del form wifi del portale ({} se non leggibile)."""
+        for path in PORTAL_FORM_PATHS:
+            try:
+                html = await self._request(f"http://{self._host}/{path}")
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Form /%s di %s non leggibile: %s", path, self._host, err)
+                continue
+            if "wifisave" not in html.lower():
+                continue
+            fields = _parse_form_fields(html)
+            if fields:
+                _LOGGER.debug(
+                    "Campi del form wifi di %s: %s", self._host, sorted(fields)
+                )
+                return fields
+        _LOGGER.debug(
+            "Form wifi di %s non leggibile, uso i campi predefiniti", self._host
+        )
+        return {}
 
     # --------------------------------------------------------------- comandi
 
@@ -399,6 +443,31 @@ class KalkotronicClient:
 def _is_config_portal(html: str) -> bool:
     low = html.lower()
     return any(marker in low for marker in PORTAL_MARKERS)
+
+
+_INPUT_TAG = re.compile(r"<input\b([^>]*)>", re.IGNORECASE)
+_ATTRIBUTE = re.compile(
+    r"""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"""
+)
+
+
+def _parse_form_fields(html: str) -> dict[str, str]:
+    """Nome e valore degli <input> di un form (checkbox e pulsanti esclusi)."""
+    fields: dict[str, str] = {}
+    for tag in _INPUT_TAG.finditer(html):
+        attrs = {
+            m.group(1).lower(): html_lib.unescape(
+                next(g for g in m.groups()[1:] if g is not None)
+            )
+            for m in _ATTRIBUTE.finditer(tag.group(1))
+        }
+        name = attrs.get("name") or attrs.get("id")
+        if not name or attrs.get("type", "").lower() in (
+            "checkbox", "radio", "submit", "button", "reset"
+        ):
+            continue
+        fields[name] = attrs.get("value", "")
+    return fields
 
 
 def _find(pattern: str, html: str) -> str | None:

@@ -1,5 +1,7 @@
 """Test dell'integrazione su un'istanza Home Assistant reale."""
 from datetime import timedelta
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 import pytest
@@ -28,14 +30,33 @@ PAGES = {
 }
 
 
+FIXTURES = Path(__file__).parent / "fixtures"
+PORTAL_ROOT = (FIXTURES / "portal_root.html").read_text()
+PORTAL_WIFI = (FIXTURES / "portal_wifi.html").read_text()
+
+
 class FakeEsp:
     def __init__(self):
         self.fail = set()
         self.calls = []
+        # True = l'ESP serve il portale WiFiManager per qualunque URL
+        self.portal = False
+        # Pagine del portale non disponibili (es. {"0wifi"})
+        self.portal_missing = set()
 
     async def request(self, client, url):
         url = str(url)
         self.calls.append(url)
+        if self.portal:
+            path = url.split("/", 3)[-1].split("?")[0]
+            if path == "wifisave":
+                self.portal = False
+                return "Credentials Saved"
+            if path in ("0wifi", "wifi"):
+                if path in self.portal_missing:
+                    raise TimeoutError(f"404 /{path}")
+                return PORTAL_WIFI
+            return PORTAL_ROOT
         pin_now = url.split("pin=")[-1] if "pin=" in url else None
         for pin, html in PAGES.items():
             if pin_now == pin:
@@ -51,7 +72,8 @@ def esp():
     async def _req(self, url):
         return await fake.request(self, url)
     with patch("custom_components.kalkotronic.client.KalkotronicClient._request", _req), \
-         patch("custom_components.kalkotronic.client.REQUEST_PAUSE", 0):
+         patch("custom_components.kalkotronic.client.REQUEST_PAUSE", 0), \
+         patch("custom_components.kalkotronic.client.REBOOT_WAIT", 0):
         yield fake
 
 
@@ -255,3 +277,70 @@ async def test_options_flow(hass, esp):
     assert (r["data"]["fast_interval"], r["data"]["home_interval"]) == (5, 5)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
+
+
+WIFI_OPTIONS = {"wifi_ssid": "Riva-IoT", "wifi_password": "segreta&1",
+                "gateway": "192.168.1.254", "subnet": "255.255.255.0"}
+
+
+async def _setup_wifi(hass):
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=HOST, data={"host": HOST},
+                            options=WIFI_OPTIONS)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def _wifisave(esp):
+    sent = [c for c in esp.calls if "/wifisave?" in c]
+    assert len(sent) == 1
+    return {k: v[0] for k, v in parse_qs(urlsplit(sent[0]).query,
+                                          keep_blank_values=True).items()}
+
+
+async def test_portale_dopo_crash_viene_riconfigurato(hass, esp):
+    """Pagina principale WiFiManager (KT_config_AP) su qualunque URL: recupero."""
+    await _setup_wifi(hass)
+    esp.portal = True
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=130))
+    await hass.async_block_till_done()
+    sent = _wifisave(esp)
+    assert sent == {"s": "Riva-IoT", "p": "segreta&1", "server": "",
+                    "port": "8080", "blynk": "YOUR_BLYNK_TOKEN",
+                    "ip": HOST, "gw": "192.168.190.254", "sn": "255.255.255.0"}
+    # Form letto senza scansione, poi salvataggio, poi dati di nuovo validi
+    assert any(c.endswith("/0wifi") for c in esp.calls)
+    assert not esp.portal
+    assert _state(hass, "sensor", "temperature").state == "21.5"
+
+
+async def test_portale_senza_0wifi_usa_wifi(hass, esp):
+    await _setup_wifi(hass)
+    esp.portal = True
+    esp.portal_missing = {"0wifi"}
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=130))
+    await hass.async_block_till_done()
+    assert any(c.endswith("/wifi") for c in esp.calls)
+    assert _wifisave(esp)["blynk"] == "YOUR_BLYNK_TOKEN"
+
+
+async def test_portale_form_illeggibile_usa_valori_predefiniti(hass, esp):
+    await _setup_wifi(hass)
+    esp.portal = True
+    esp.portal_missing = {"0wifi", "wifi"}
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=130))
+    await hass.async_block_till_done()
+    sent = _wifisave(esp)
+    assert (sent["port"], sent["blynk"], sent["ip"]) == ("8080", "YOUR_BLYNK_TOKEN", HOST)
+    # Senza form valgono gateway e subnet dell'integrazione
+    assert (sent["gw"], sent["sn"]) == ("192.168.1.254", "255.255.255.0")
+
+
+async def test_portale_senza_parametri_wifi_non_salva(hass, esp):
+    await _setup(hass)
+    esp.portal = True
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=130))
+    await hass.async_block_till_done()
+    assert not [c for c in esp.calls if "wifisave" in c]
+    assert esp.portal

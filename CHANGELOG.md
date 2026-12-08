@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1 (dicembre 2026)
+
+### Recupero automatico del wifi
+- **Corretto il rilevamento del portale di configurazione.** Dopo un crash l'ESP resta connesso al wifi ma serve la pagina principale del portale WiFiManager (*KT_config_AP*) per qualunque URL. L'integrazione cercava solo il testo `wifisave`, che compare nel form di `/wifi` e non in quella pagina: il recupero non partiva mai. Ora il portale viene riconosciuto anche da `WiFiManager` e `KT_config_AP`.
+- Prima di salvare viene letto il form wifi (`/0wifi`, senza scansione delle reti; in alternativa `/wifi`) e i campi già compilati sull'ESP (server, porta, token, gateway, subnet) vengono reinviati invariati: come farebbe una persona, si inseriscono solo SSID e password. L'IP resta quello configurato in Home Assistant. Se il form non è leggibile si usano i valori predefiniti della v0.4.
+
+### Test
+- Nuovi test con le pagine reali del portale (`tests/fixtures/`): recupero completo dopo il crash, ripiego su `/wifi`, form illeggibile, parametri wifi assenti.
+
 ## 0.7.0 (novembre 2026)
 
 ### Carico sull'ESP8266
