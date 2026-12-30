@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.2 (dicembre 2026)
+
+### Sincronizzazione dell'orario
+- Il servizio `update_datetime` ora **verifica** l'impostazione: dopo 5 secondi rilegge *Ora e data KT* dalla Home e, se lo scarto supera 2 minuti (ad esempio un anno nel 2020, che manda la centralina in protezione), ripete l'invio dopo 10 secondi, fino a 3 tentativi. Viene ripetuto anche se l'invio o la rilettura falliscono per un errore di rete.
+- Se dopo 3 tentativi l'orario non è confermato il servizio termina con un errore. Se la Home non contiene un orario riconoscibile l'orario viene comunque impostato, con un avviso nel log.
+- Il servizio restituisce l'esito per dispositivo (`verified`, `attempts`, `device_datetime`), utilizzabile con `response_variable`.
+- Al termine System Problem viene riletto subito, senza attendere il ciclo di 10 minuti.
+
+### Test
+- Nuovi test sulla Home reale (`tests/fixtures/home.html`, riga `Ora e data KT:>gg.mm.aaaa hh:mm`): verifica al primo tentativo, data 2020 corretta al secondo, errore dopo 3 tentativi, Home non leggibile, orario non presente, parser di formati diversi.
+
 ## 0.7.1 (dicembre 2026)
 
 ### Recupero automatico del wifi

@@ -49,7 +49,7 @@
   "services": {
     "update_datetime": {
       "name": "Sincronizza data e ora",
-      "description": "Imposta sul dispositivo Kalkotronic la data e l'ora di Home Assistant (il dispositivo non supporta NTP)."
+      "description": "Imposta sul dispositivo Kalkotronic la data e l'ora di Home Assistant (il dispositivo non supporta NTP), poi le rilegge dalla Home e ripete l'impostazione fino a 3 volte se non coincidono."
     }
   }
 }

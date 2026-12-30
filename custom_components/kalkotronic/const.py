@@ -38,6 +38,12 @@ STALE_FACTOR = 3
 STALE_MIN = 600
 FAILURE_LOG_THRESHOLD = 3    # cicli falliti consecutivi su una pagina prima di un warning nel log
 
+# Sincronizzazione dell'orario con verifica
+SYNC_ATTEMPTS = 3            # tentativi complessivi di impostazione
+SYNC_VERIFY_DELAY = 5        # secondi tra l'impostazione e la rilettura della Home
+SYNC_RETRY_DELAY = 10        # secondi di attesa prima di un nuovo tentativo
+SYNC_TOLERANCE = 120         # scarto massimo accettato (secondi): il dispositivo ha la risoluzione del minuto
+
 # Recupero automatico del wifi
 RECOVERY_COOLDOWN = 300      # secondi minimi tra due tentativi di recupero
 REBOOT_WAIT = 30             # attesa del riavvio dell'ESP dopo il salvataggio

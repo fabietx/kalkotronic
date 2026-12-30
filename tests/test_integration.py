@@ -33,6 +33,8 @@ PAGES = {
 FIXTURES = Path(__file__).parent / "fixtures"
 PORTAL_ROOT = (FIXTURES / "portal_root.html").read_text()
 PORTAL_WIFI = (FIXTURES / "portal_wifi.html").read_text()
+# Home reale: "Ora e data KT:>30.12.2026 22:11"
+HOME_REAL = (FIXTURES / "home.html").read_text()
 
 
 class FakeEsp:
@@ -43,10 +45,28 @@ class FakeEsp:
         self.portal = False
         # Pagine del portale non disponibili (es. {"0wifi"})
         self.portal_missing = set()
+        # Orologio della centralina (None = la Home non mostra l'orario)
+        self.clock = None
+        # Prossime impostazioni dell'orario registrate con l'anno 2020
+        self.bad_sets = 0
+        # False = la Home non contiene "Ora e data KT"
+        self.show_clock = True
 
     async def request(self, client, url):
         url = str(url)
         self.calls.append(url)
+        if "Mia_Data_ora=" in url:
+            from urllib.parse import unquote_plus
+            value = unquote_plus(url.split("Mia_Data_ora=")[-1])
+            if self.bad_sets > 0:
+                self.bad_sets -= 1
+                value = value[:6] + "2020" + value[10:]
+            self.clock = value
+            return "OK"
+        if self.clock is not None and self.show_clock and url.endswith("pin=Home"):
+            if "Home" in self.fail:
+                raise TimeoutError("timeout Home")
+            return HOME_REAL.replace("30.12.2026 22:11", self.clock)
         if self.portal:
             path = url.split("/", 3)[-1].split("?")[0]
             if path == "wifisave":
@@ -73,7 +93,9 @@ def esp():
         return await fake.request(self, url)
     with patch("custom_components.kalkotronic.client.KalkotronicClient._request", _req), \
          patch("custom_components.kalkotronic.client.REQUEST_PAUSE", 0), \
-         patch("custom_components.kalkotronic.client.REBOOT_WAIT", 0):
+         patch("custom_components.kalkotronic.client.REBOOT_WAIT", 0), \
+         patch("custom_components.kalkotronic.client.SYNC_VERIFY_DELAY", 0), \
+         patch("custom_components.kalkotronic.client.SYNC_RETRY_DELAY", 0):
         yield fake
 
 
@@ -344,3 +366,95 @@ async def test_portale_senza_parametri_wifi_non_salva(hass, esp):
     await hass.async_block_till_done()
     assert not [c for c in esp.calls if "wifisave" in c]
     assert esp.portal
+
+
+async def _sync(hass):
+    return await hass.services.async_call(
+        DOMAIN, "update_datetime", {}, blocking=True, return_response=True
+    )
+
+
+async def test_orario_verificato_al_primo_tentativo(hass, esp):
+    await hass.config.async_set_time_zone("Europe/Rome")
+    await _setup(hass)
+    esp.clock = "01.01.2020 00:00"
+    result = await _sync(hass)
+    dev = result["devices"][0]
+    assert (dev["verified"], dev["attempts"]) == (True, 1)
+    assert len([c for c in esp.calls if "Mia_Data_ora=" in c]) == 1
+    assert dev["device_datetime"].startswith(dt_util.now().strftime("%Y-%m-%dT%H"))
+
+
+async def test_orario_errato_viene_ripetuto(hass, esp):
+    """La centralina registra il 2020: la verifica lo rileva e ripete."""
+    await hass.config.async_set_time_zone("Europe/Rome")
+    await _setup(hass)
+    esp.clock = "01.01.2020 00:00"
+    esp.bad_sets = 1
+    result = await _sync(hass)
+    dev = result["devices"][0]
+    assert (dev["verified"], dev["attempts"]) == (True, 2)
+    assert len([c for c in esp.calls if "Mia_Data_ora=" in c]) == 2
+    assert esp.clock[6:10] == dt_util.now().strftime("%Y")
+
+
+async def test_orario_sempre_errato_segnala_errore(hass, esp):
+    from homeassistant.exceptions import HomeAssistantError
+    await _setup(hass)
+    esp.clock = "01.01.2020 00:00"
+    esp.bad_sets = 99
+    with pytest.raises(HomeAssistantError, match="non confermato dopo 3 tentativi"):
+        await hass.services.async_call(DOMAIN, "update_datetime", {}, blocking=True)
+    assert len([c for c in esp.calls if "Mia_Data_ora=" in c]) == 3
+
+
+async def test_orario_home_non_leggibile_ripete(hass, esp):
+    await _setup(hass)
+    esp.clock = "01.01.2020 00:00"
+    esp.fail = {"Home"}
+    from homeassistant.exceptions import HomeAssistantError
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "update_datetime", {}, blocking=True)
+    assert len([c for c in esp.calls if "Mia_Data_ora=" in c]) == 3
+
+
+async def test_orario_non_verificabile_non_blocca(hass, esp):
+    """Home senza "Ora e data KT": un solo invio, nessun errore."""
+    await _setup(hass)
+    esp.show_clock = False
+    result = await _sync(hass)
+    assert result["devices"][0]["verified"] is None
+    assert len([c for c in esp.calls if "Mia_Data_ora=" in c]) == 1
+
+
+def test_parser_home_reale():
+    from custom_components.kalkotronic.client import (
+        _parse_device_datetime, _parse_home_status,
+    )
+    moment = _parse_device_datetime(HOME_REAL)
+    assert (moment.year, moment.month, moment.day, moment.hour, moment.minute) == (
+        2026, 12, 30, 22, 11)
+    assert _parse_home_status(HOME_REAL)["system_problem"] is False
+    # Anno errato come quello visto sull'impianto
+    wrong = _parse_device_datetime(HOME_REAL.replace("30.12.2026", "30.12.2020"))
+    assert wrong.year == 2020
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<p>Ora e data KT: <b>30.12.2026 21:11</b></p>", (2026, 12, 30, 21, 11)),
+        ("Ora e data KT:<br>21:11:05 30/12/2026", (2026, 12, 30, 21, 11)),
+        ("<td>Ora e data KT</td><td>30-12-26 - 21:11</td>", (2026, 12, 30, 21, 11)),
+        ("<p>Orologio: 01.01.2020 00:03</p>", (2020, 1, 1, 0, 3)),
+        ("<p>Ora e data KT: --</p>", None),
+        ("<p>nessun orario</p>", None),
+    ],
+)
+def test_parser_orario(html, expected):
+    from custom_components.kalkotronic.client import _parse_device_datetime
+    moment = _parse_device_datetime(html)
+    if expected is None:
+        assert moment is None
+    else:
+        assert (moment.year, moment.month, moment.day, moment.hour, moment.minute) == expected

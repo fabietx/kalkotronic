@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 import html as html_lib
 import logging
@@ -28,6 +29,10 @@ from .const import (
     REQUEST_TIMEOUT,
     STALE_FACTOR,
     STALE_MIN,
+    SYNC_ATTEMPTS,
+    SYNC_RETRY_DELAY,
+    SYNC_TOLERANCE,
+    SYNC_VERIFY_DELAY,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,6 +65,20 @@ PAGE_ENERGY = "Consumielettrici"
 # Se uno di questi valori di CaricaDatiImp cambia, la Home viene riletta subito
 # anche se il suo intervallo non è scaduto: System Problem resta reattivo
 HOME_TRIGGERS = ("status_message", "temp_alarms", "fuse_alarms")
+
+
+@dataclass
+class SyncResult:
+    """Esito della sincronizzazione dell'orario.
+
+    verified: True se la rilettura conferma l'orario, False se dopo tutti i
+    tentativi il dispositivo segna un orario diverso o non risponde, None se la
+    Home non contiene un orario riconoscibile (verifica non possibile).
+    """
+
+    verified: bool | None
+    attempts: int
+    device_datetime: datetime | None
 
 
 class KalkotronicClient:
@@ -265,6 +284,79 @@ class KalkotronicClient:
         giorni di ritardo l'impianto si blocca comunque.
         """
         await self._request(URL(f"http://{self._host}/?pin=ResAllSET+", encoded=True))
+
+    async def sync_datetime(self, now: Callable[[], datetime]) -> SyncResult:
+        """Imposta l'orario e lo verifica rileggendo "Ora e data KT" dalla Home.
+
+        A volte la centralina registra una data errata (ad esempio un anno nel
+        2020) e va in protezione: se la rilettura non coincide con l'ora di
+        Home Assistant l'impostazione viene ripetuta, fino a SYNC_ATTEMPTS
+        volte. now() restituisce l'ora nel fuso di Home Assistant.
+        """
+        seen: datetime | None = None
+        for attempt in range(1, SYNC_ATTEMPTS + 1):
+            if attempt > 1:
+                await asyncio.sleep(SYNC_RETRY_DELAY)
+            try:
+                await self.set_datetime(now())
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Tentativo %d/%d: impostazione orario su %s non riuscita (%s)",
+                    attempt, SYNC_ATTEMPTS, self._host, err,
+                )
+                continue
+            await asyncio.sleep(SYNC_VERIFY_DELAY)
+            try:
+                seen = await self.read_device_datetime()
+            except _DatetimeNotFound:
+                _LOGGER.warning(
+                    "Orario impostato su %s ma non verificabile: \"Ora e data KT\" "
+                    "non trovato nella Home",
+                    self._host,
+                )
+                return SyncResult(None, attempt, None)
+            except Exception as err:  # noqa: BLE001
+                seen = None
+                _LOGGER.warning(
+                    "Tentativo %d/%d: orario di %s non rileggibile (%s)",
+                    attempt, SYNC_ATTEMPTS, self._host, err,
+                )
+            else:
+                expected = now().replace(tzinfo=None)
+                if abs((seen - expected).total_seconds()) <= SYNC_TOLERANCE:
+                    if attempt > 1:
+                        _LOGGER.warning(
+                            "Orario di %s corretto al tentativo %d", self._host, attempt
+                        )
+                    return SyncResult(True, attempt, seen)
+                _LOGGER.warning(
+                    "Tentativo %d/%d: %s segna %s invece di %s",
+                    attempt, SYNC_ATTEMPTS, self._host,
+                    seen.strftime("%d.%m.%Y %H:%M"), expected.strftime("%d.%m.%Y %H:%M"),
+                )
+        return SyncResult(False, SYNC_ATTEMPTS, seen)
+
+    async def read_device_datetime(self) -> datetime:
+        """Legge "Ora e data KT" dalla Home (che aggiorna anche System Problem)."""
+        html = await self._get_page(PAGE_HOME)
+        try:
+            values = _parse_home_status(html)
+        except ValueError:
+            pass
+        else:
+            stamp = time.monotonic()
+            self._page_read[PAGE_HOME] = stamp
+            for key, value in values.items():
+                self._cache[key] = (value, stamp, PAGE_HOME)
+        moment = _parse_device_datetime(html)
+        if moment is None:
+            _LOGGER.debug("Home di %s senza orario riconoscibile: %.500s", self._host, html)
+            raise _DatetimeNotFound
+        return moment
+
+    def force_page(self, page: str) -> None:
+        """Fa rileggere la pagina al prossimo ciclo, anche a intervallo non scaduto."""
+        self._page_read.pop(page, None)
 
     async def set_datetime(self, moment: datetime) -> None:
         """Imposta data e ora sul dispositivo (non supporta NTP)."""
@@ -542,6 +634,47 @@ def _parse_snooze_data(html: str) -> dict[str, Any]:
     if days is None:
         raise ValueError("giorni alla riattivazione non trovati in ResAll")
     return {"maintenance_snooze_days": days}
+
+
+class _DatetimeNotFound(Exception):
+    """La pagina non contiene un orario riconoscibile."""
+
+
+_DATE = r"(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})"
+_TIME = r"(\d{1,2}):(\d{2})(?::(\d{2}))?"
+
+
+def _parse_device_datetime(html: str) -> datetime | None:
+    """Data e ora del dispositivo dalla riga "Ora e data KT" della Home.
+
+    Accetta data gg.mm.aaaa (anche con / o -, anno a 2 o 4 cifre) e ora hh:mm
+    o hh:mm:ss, in qualunque ordine e con tag HTML in mezzo. Se l'etichetta non
+    c'è, usa l'unica coppia data/ora presente nella pagina, se è una sola.
+    """
+    text = " ".join(re.sub(r"<[^>]+>", " ", html_lib.unescape(html)).split())
+    label = re.search(r"ora\s+e\s+data\s+kt", text, re.IGNORECASE)
+    if label:
+        window = text[label.end(): label.end() + 80]
+        date = re.search(_DATE, window)
+        clock = re.search(_TIME, window)
+    else:
+        dates = re.findall(_DATE, text)
+        clocks = re.findall(_TIME, text)
+        if len(dates) != 1 or len(clocks) != 1:
+            return None
+        date = re.search(_DATE, text)
+        clock = re.search(_TIME, text)
+    if not date or not clock:
+        return None
+    day, month, year = (int(group) for group in date.groups())
+    if year < 100:
+        year += 2000
+    hour, minute = int(clock.group(1)), int(clock.group(2))
+    second = int(clock.group(3) or 0)
+    try:
+        return datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return None
 
 
 def _parse_home_status(html: str) -> dict[str, Any]:

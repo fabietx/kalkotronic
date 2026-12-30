@@ -1,4 +1,4 @@
-# Kalko Tronic Integration v0.7.1
+# Kalko Tronic Integration v0.7.2
 
 Integrazione custom per Home Assistant che monitora un addolcitore d'acqua Kalkotronic tramite il webserver ESP8266 integrato (scraping delle pagine locali, nessun cloud).
 
@@ -34,7 +34,11 @@ Dopo un crash l'ESP-01 può restare connesso al wifi ma servire, al posto dei da
 Per attivarlo vanno compilati in *Impostazioni > Dispositivi e servizi > Kalkotronic > Configura* almeno SSID, password e gateway. Tra due tentativi passano almeno 5 minuti. Ogni recupero viene registrato nel log come avviso.
 
 ## Sincronizzazione dell'orario
-Il dispositivo non supporta NTP. Il servizio `kalkotronic.update_datetime` invia data e ora di Home Assistant con lo stesso formato del pulsante *Invia* della pagina di diagnostica (`gg.mm.aaaa hh:mm`). Esempio di automazione giornaliera:
+Il dispositivo non supporta NTP. Il servizio `kalkotronic.update_datetime` invia data e ora di Home Assistant con lo stesso formato del pulsante *Invia* della pagina di diagnostica (`gg.mm.aaaa hh:mm`).
+
+Dopo l'invio il servizio attende 5 secondi e rilegge la riga *Ora e data KT* dalla Home. Se l'orario letto si discosta da quello di Home Assistant di oltre 2 minuti (ad esempio un anno nel 2020, che manda la centralina in protezione), ripete l'impostazione dopo 10 secondi, fino a 3 tentativi. Se nemmeno il terzo va a buon fine il servizio termina con un errore, utile per farsi avvisare da un'automazione. Al termine System Problem viene riletto subito.
+
+Il servizio restituisce l'esito per ogni dispositivo (`verified`, `attempts`, `device_datetime`), utilizzabile con `response_variable`. Esempio di automazione giornaliera:
 
 ```yaml
 automation:
@@ -44,6 +48,16 @@ automation:
         at: "03:00:00"
     actions:
       - action: kalkotronic.update_datetime
+        continue_on_error: true
+        response_variable: esito
+      - if:
+          - condition: template
+            value_template: "{{ esito is not defined or not esito.devices[0].verified }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Kalkotronic
+              message: "Sincronizzazione dell'orario non confermata: controlla la centralina."
 ```
 
 ## Installazione

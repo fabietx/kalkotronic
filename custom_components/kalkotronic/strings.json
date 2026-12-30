@@ -49,7 +49,7 @@
   "services": {
     "update_datetime": {
       "name": "Synchronize date and time",
-      "description": "Sets the Home Assistant date and time on the Kalkotronic device (the device does not support NTP)."
+      "description": "Sets the Home Assistant date and time on the Kalkotronic device (which does not support NTP), then reads it back from the Home page and repeats the setting up to 3 times if it does not match."
     }
   }
 }
